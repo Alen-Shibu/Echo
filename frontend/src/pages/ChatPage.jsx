@@ -1,5 +1,5 @@
 // frontend/src/pages/ChatPage.jsx
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../store/useAuthStore";
 import { useChatStore } from "../store/useChatStore";
@@ -79,8 +79,8 @@ const ChatPage = () => {
   const { authUser, logout, isCheckingAuth } = useAuthStore();
   const {
     contacts, chats, messages, selectedUser, activeTab,
-    isUsersLoading, isMessagesLoading,
-    setActiveTab, setSelectedUser, getAllMessages,
+    isUsersLoading, isMessagesLoading, isLoadingMore, hasMoreMessages,
+    setActiveTab, setSelectedUser, getAllMessages, loadMoreMessages,
     sendMessage, initializeChat, reset, isSoundEnabled, toggleSound
   } = useChatStore();
 
@@ -97,6 +97,10 @@ const ChatPage = () => {
   const [isTyping, setIsTyping] = useState(false);
 
   const messagesEndRef = useRef(null);
+  const chatMessagesRef = useRef(null);
+  const scrollSnapshotRef = useRef(null);
+  const hasInitialScrolledRef = useRef(false);
+  const prevLastMessageIdRef = useRef(null);
   const inputRef = useRef(null);
   const emojiButtonRef = useRef(null);
   const emojiPickerRef = useRef(null);
@@ -112,14 +116,71 @@ const ChatPage = () => {
   }, [authUser]);
 
   useEffect(() => {
+    hasInitialScrolledRef.current = false;
+    scrollSnapshotRef.current = null;
+    prevLastMessageIdRef.current = null;
     if (selectedUser?._id || selectedUser?.id) {
       getAllMessages(selectedUser._id || selectedUser.id);
     }
   }, [selectedUser, getAllMessages]);
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  // Preserve exact scroll offset when older messages are prepended at the top,
+  // and only auto-scroll to bottom on initial chat open or new tail messages.
+  useLayoutEffect(() => {
+    const container = chatMessagesRef.current;
+    if (!container) return;
+
+    if (scrollSnapshotRef.current) {
+      const { prevScrollHeight, prevScrollTop } = scrollSnapshotRef.current;
+      container.scrollTop = container.scrollHeight - prevScrollHeight + prevScrollTop;
+      scrollSnapshotRef.current = null;
+      return;
+    }
+
+    if (isMessagesLoading || messages.length === 0) return;
+
+    const lastMsgId = messages[messages.length - 1]?._id;
+    const isInitialLoad = !hasInitialScrolledRef.current;
+    const appendedAtBottom = lastMsgId && lastMsgId !== prevLastMessageIdRef.current;
+    prevLastMessageIdRef.current = lastMsgId;
+
+    if (isInitialLoad) {
+      container.scrollTop = container.scrollHeight;
+      hasInitialScrolledRef.current = true;
+      return;
+    }
+
+    if (appendedAtBottom) {
+      const distanceFromBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight;
+      // Only auto-scroll if user is already near the bottom or just sent a message
+      if (distanceFromBottom < 200 || messages[messages.length - 1]?.senderId === authUser?._id) {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
+    }
+  }, [messages, isMessagesLoading, authUser?._id]);
+
+  const triggerLoadMore = () => {
+    const container = chatMessagesRef.current;
+    if (!container || !selectedUser || isLoadingMore || !hasMoreMessages || isMessagesLoading) {
+      return;
+    }
+    scrollSnapshotRef.current = {
+      prevScrollHeight: container.scrollHeight,
+      prevScrollTop: container.scrollTop,
+    };
+    loadMoreMessages(selectedUser._id || selectedUser.id);
+  };
+
+  const handleMessagesScroll = () => {
+    const container = chatMessagesRef.current;
+    // Wait until initial scroll-to-bottom has completed so scrollTop === 0 on mount
+    // does not prematurely trigger loading page 2.
+    if (!container || !hasInitialScrolledRef.current) return;
+    if (container.scrollTop <= 80) {
+      triggerLoadMore();
+    }
+  };
 
   // ✅ Play notification sound on incoming live or flushed messages
   // (Message state & delivery/read acks are handled globally in useSocketStore -> useChatStore)
@@ -407,7 +468,7 @@ const ChatPage = () => {
             </div>
           ) : (
             <>
-              <div className="chat-messages">
+              <div className="chat-messages" ref={chatMessagesRef} onScroll={handleMessagesScroll}>
                 {isMessagesLoading ? (
                   <div className="loading-messages">
                     <div className="loader"></div>
@@ -421,6 +482,15 @@ const ChatPage = () => {
                   </div>
                 ) : (
                   <>
+                    {isLoadingMore ? (
+                      <div className="load-older-bar">Loading older messages...</div>
+                    ) : hasMoreMessages ? (
+                      <button type="button" className="load-older-btn" onClick={triggerLoadMore}>
+                        Load older messages
+                      </button>
+                    ) : (
+                      <div className="history-end-label">Beginning of conversation</div>
+                    )}
                     {messages.map((message, idx) => {
                       const showDateDivider = idx === 0 || formatDate(message.createdAt) !== formatDate(messages[idx - 1].createdAt);
                       return (
