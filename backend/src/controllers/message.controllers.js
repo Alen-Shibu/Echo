@@ -3,6 +3,7 @@ import Message from '../models/message.model.js'
 import cloudinary from '../lib/cloudinary.js'
 import mongoose from 'mongoose';
 import { io, onlineUsers } from '../server.js'
+import { markMessagesRead } from '../lib/messageDelivery.js'
 
 export const getAllContacts = async(req,res) => {
     try {
@@ -39,6 +40,15 @@ export const getAllMessages = async(req,res) => {
     try {
     const loggedUserId = req.user._id
     const otherUserId = req.params.id
+
+    // Opening a conversation marks any unread messages from the other user as "read"
+    // and immediately notifies the sender over Socket.IO if they are online.
+    await markMessagesRead({
+        readerId: loggedUserId,
+        senderId: otherUserId,
+        io,
+        onlineUsers
+    })
 
     const messages = await Message.find({
         $or: [
@@ -80,7 +90,8 @@ export const sendMessage = async(req,res) => {
             senderId,
             receiverId,
             text: text?.trim(),
-            image: imageUrl
+            image: imageUrl,
+            status: "sent"
         })
         await newMessage.save()
 
@@ -88,6 +99,8 @@ export const sendMessage = async(req,res) => {
         if(receiverSocketId){
             io.to(receiverSocketId).emit("newMessage", newMessage)
         }
+        // If receiver is offline, the saved message stays in MongoDB with status: "sent"
+        // and will be flushed to their socket when they reconnect.
 
         res.status(201).json(newMessage)
     } catch (error) {

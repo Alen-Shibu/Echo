@@ -25,6 +25,28 @@ export const useSocketStore = create((set, get) => ({
       useChatStore.getState().addNewContact(newUser)
     })
 
+    socket.on("newMessage", async (message) => {
+      const { useChatStore } = await import('./useChatStore.js')
+      useChatStore.getState().handleIncomingMessage(message, socket)
+    })
+
+    // Server flushes missed offline messages on reconnect and expects an ack
+    socket.on("queuedMessages", async (queuedMessages, ack) => {
+      const { useChatStore } = await import('./useChatStore.js')
+      useChatStore.getState().handleQueuedMessages(queuedMessages, socket)
+      if (typeof ack === "function") ack({ received: true })
+    })
+
+    socket.on("messages:delivered", async (payload) => {
+      const { useChatStore } = await import('./useChatStore.js')
+      useChatStore.getState().updateMessagesStatus({ ...payload, status: "delivered" })
+    })
+
+    socket.on("messages:read", async (payload) => {
+      const { useChatStore } = await import('./useChatStore.js')
+      useChatStore.getState().updateMessagesStatus({ ...payload, status: "read" })
+    })
+
     set({ socket })
   },
 
