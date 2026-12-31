@@ -419,6 +419,31 @@ body {
   margin: 16px 0;
 }
 
+.load-older-bar,
+.history-end-label {
+  text-align: center;
+  font-size: 0.72rem;
+  color: var(--text-tertiary);
+  padding: 6px 0;
+}
+
+.load-older-btn {
+  align-self: center;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  padding: 5px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.load-older-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .date-divider span {
   background: var(--bg-tertiary);
   padding: 4px 12px;

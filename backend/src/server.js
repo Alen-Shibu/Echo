@@ -18,6 +18,7 @@ import { flushOfflineMessages, getUserRoom, markMessagesDelivered, markMessagesR
 import { checkRateLimit } from './lib/rateLimit.js'
 import authRoutes from './routes/auth.routes.js'
 import messageRoutes from './routes/message.routes.js'
+import { backfillConversationIds } from './controllers/message.controllers.js'
 
 const PORT = process.env.PORT || 5000
 const app = express();
@@ -146,6 +147,7 @@ let presenceSweepTimer = null;
 const startServer = async() => {
     try {
         await connectDB();
+        await backfillConversationIds();
 
         const { pubClient, subClient } = await connectRedis();
         if (pubClient && subClient) {

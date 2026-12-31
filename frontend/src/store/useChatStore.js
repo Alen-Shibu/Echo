@@ -20,6 +20,9 @@ export const useChatStore = create((set, get) => ({
     activeTab: "chats",
     selectedUser: null,
     isMessagesLoading: false,
+    isLoadingMore: false,
+    hasMoreMessages: false,
+    nextCursor: null,
     isUsersLoading: false,
     isInitialized: false,
 
@@ -84,15 +87,63 @@ initializeChat: async () => {
     getAllMessages: async (userId) => {
         if (!userId) return
         try {
-            set({ isMessagesLoading: true })
-            const res = await api.get(`/message/${userId}`)
-            set({ messages: res.data })
-            return res.data
+            set({
+                isMessagesLoading: true,
+                messages: [],
+                nextCursor: null,
+                hasMoreMessages: false,
+            })
+            const res = await api.get(`/message/${userId}`, { params: { limit: 30 } })
+            const payload = res.data
+            const messages = Array.isArray(payload) ? payload : (payload.messages || [])
+            const nextCursor = Array.isArray(payload) ? null : (payload.nextCursor ?? null)
+            const hasMoreMessages = Array.isArray(payload) ? false : Boolean(payload.hasMore)
+
+            // Guard against switching chats while the request was in flight
+            const currentSelected = get().selectedUser;
+            if ((currentSelected?._id || currentSelected?.id) !== userId) return []
+
+            set({ messages, nextCursor, hasMoreMessages })
+            return messages
         } catch (error) {
             toast.error(error.response?.data?.message || "Failed to load messages")
             return []
         } finally {
             set({ isMessagesLoading: false })
+        }
+    },
+
+    loadMoreMessages: async (userId) => {
+        const { nextCursor, hasMoreMessages, isLoadingMore } = get();
+        if (!userId || !nextCursor || !hasMoreMessages || isLoadingMore) return [];
+
+        try {
+            set({ isLoadingMore: true });
+            const res = await api.get(`/message/${userId}`, {
+                params: { cursor: nextCursor, limit: 30 },
+            });
+            const { messages: older = [], nextCursor: updatedCursor = null, hasMore = false } = res.data;
+
+            // Drop stale response if the user switched conversations while paging
+            const currentSelected = get().selectedUser;
+            if ((currentSelected?._id || currentSelected?.id) !== userId) return [];
+
+            set((state) => {
+                const existingIds = new Set(state.messages.map((m) => m._id));
+                const uniqueOlder = older.filter((m) => !existingIds.has(m._id));
+                return {
+                    messages: [...uniqueOlder, ...state.messages],
+                    nextCursor: updatedCursor,
+                    hasMoreMessages: Boolean(hasMore),
+                };
+            });
+
+            return older;
+        } catch (error) {
+            toast.error(error.response?.data?.message || "Failed to load older messages");
+            return [];
+        } finally {
+            set({ isLoadingMore: false });
         }
     },
 
@@ -127,6 +178,9 @@ initializeChat: async () => {
             selectedUser: null,
             isInitialized: false,
             isMessagesLoading: false,
+            isLoadingMore: false,
+            hasMoreMessages: false,
+            nextCursor: null,
             isUsersLoading: false
         })
     },
