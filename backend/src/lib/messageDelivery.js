@@ -1,11 +1,15 @@
 import mongoose from "mongoose";
 import Message from "../models/message.model.js";
 
+export function getUserRoom(userId) {
+  return `user:${userId.toString()}`;
+}
+
 /**
  * Marks a batch of messages as "delivered" for a specific recipient and notifies
- * each original sender if they are currently online.
+ * each original sender across any server instance via their Socket.IO user room.
  */
-export async function markMessagesDelivered({ receiverId, messageIds, io, onlineUsers }) {
+export async function markMessagesDelivered({ receiverId, messageIds, io }) {
   if (!receiverId || !Array.isArray(messageIds) || messageIds.length === 0) return [];
 
   const validIds = messageIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
@@ -40,14 +44,13 @@ export async function markMessagesDelivered({ receiverId, messageIds, io, online
   }
 
   for (const [senderId, senderMessageIds] of bySender.entries()) {
-    const senderSocketId = onlineUsers[senderId];
-    if (senderSocketId) {
-      io.to(senderSocketId).emit("messages:delivered", {
-        by: receiverId.toString(),
-        messageIds: senderMessageIds,
-        deliveredAt,
-      });
-    }
+    // Emit to the sender's room instead of a single socketId so multi-tab and
+    // multi-instance routing work seamlessly through @socket.io/redis-adapter.
+    io.to(getUserRoom(senderId)).emit("messages:delivered", {
+      by: receiverId.toString(),
+      messageIds: senderMessageIds,
+      deliveredAt,
+    });
   }
 
   return idsToUpdate;
@@ -55,9 +58,9 @@ export async function markMessagesDelivered({ receiverId, messageIds, io, online
 
 /**
  * Marks messages from `senderId` to `readerId` as "read" and notifies the sender
- * in real time if they are connected.
+ * in real time via their Socket.IO user room.
  */
-export async function markMessagesRead({ readerId, senderId, messageIds, io, onlineUsers }) {
+export async function markMessagesRead({ readerId, senderId, messageIds, io }) {
   if (!readerId || !senderId) return [];
   if (!mongoose.Types.ObjectId.isValid(readerId) || !mongoose.Types.ObjectId.isValid(senderId)) {
     return [];
@@ -86,14 +89,11 @@ export async function markMessagesRead({ readerId, senderId, messageIds, io, onl
     { $set: { status: "read", readAt } }
   );
 
-  const senderSocketId = onlineUsers[senderId.toString()];
-  if (senderSocketId) {
-    io.to(senderSocketId).emit("messages:read", {
-      by: readerId.toString(),
-      messageIds: unreadIds.map((id) => id.toString()),
-      readAt,
-    });
-  }
+  io.to(getUserRoom(senderId)).emit("messages:read", {
+    by: readerId.toString(),
+    messageIds: unreadIds.map((id) => id.toString()),
+    readAt,
+  });
 
   return unreadIds;
 }
@@ -107,7 +107,7 @@ export async function markMessagesRead({ readerId, senderId, messageIds, io, onl
  * undelivered message. On reconnect we flush them in chronological order and wait for a
  * Socket.IO ack before flipping them to "delivered" so dropped packets are safely retried.
  */
-export async function flushOfflineMessages({ userId, socket, io, onlineUsers }) {
+export async function flushOfflineMessages({ userId, socket, io }) {
   if (!userId || !mongoose.Types.ObjectId.isValid(userId)) return;
 
   const queuedMessages = await Message.find({
@@ -131,7 +131,6 @@ export async function flushOfflineMessages({ userId, socket, io, onlineUsers }) 
         receiverId: userId,
         messageIds: queuedIds,
         io,
-        onlineUsers,
       });
     } catch (ackError) {
       console.error("Failed to mark flushed messages delivered:", ackError);

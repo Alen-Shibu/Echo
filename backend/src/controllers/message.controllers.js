@@ -2,8 +2,8 @@ import User from '../models/user.model.js'
 import Message from '../models/message.model.js'
 import cloudinary from '../lib/cloudinary.js'
 import mongoose from 'mongoose';
-import { io, onlineUsers } from '../server.js'
-import { markMessagesRead } from '../lib/messageDelivery.js'
+import { io } from '../server.js'
+import { getUserRoom, markMessagesRead } from '../lib/messageDelivery.js'
 
 export const getAllContacts = async(req,res) => {
     try {
@@ -46,8 +46,7 @@ export const getAllMessages = async(req,res) => {
     await markMessagesRead({
         readerId: loggedUserId,
         senderId: otherUserId,
-        io,
-        onlineUsers
+        io
     })
 
     const messages = await Message.find({
@@ -95,12 +94,11 @@ export const sendMessage = async(req,res) => {
         })
         await newMessage.save()
 
-        const receiverSocketId = onlineUsers[receiverId];
-        if(receiverSocketId){
-            io.to(receiverSocketId).emit("newMessage", newMessage)
-        }
-        // If receiver is offline, the saved message stays in MongoDB with status: "sent"
-        // and will be flushed to their socket when they reconnect.
+        // Emit to the receiver's Socket.IO user room so the Redis adapter routes
+        // it to whichever server instance holds the receiver's active socket(s).
+        // If the receiver is offline (no sockets in room), this is a safe no-op and
+        // the message stays in MongoDB with status: "sent" until they reconnect.
+        io.to(getUserRoom(receiverId)).emit("newMessage", newMessage)
 
         res.status(201).json(newMessage)
     } catch (error) {

@@ -4,9 +4,17 @@ import cookieParser from 'cookie-parser'
 import cors from "cors";
 import http from "http"
 import {Server} from "socket.io"
+import { createAdapter } from "@socket.io/redis-adapter"
 
 import {connectDB} from './lib/db.js'
-import { flushOfflineMessages, markMessagesDelivered, markMessagesRead } from './lib/messageDelivery.js'
+import { connectRedis, disconnectRedis } from './lib/redis.js'
+import {
+  getOnlineUserIds,
+  markSocketOffline,
+  markSocketOnline,
+  pruneExpiredPresence,
+} from './lib/presence.js'
+import { flushOfflineMessages, getUserRoom, markMessagesDelivered, markMessagesRead } from './lib/messageDelivery.js'
 import authRoutes from './routes/auth.routes.js'
 import messageRoutes from './routes/message.routes.js'
 
@@ -22,29 +30,45 @@ const io = new Server(server,{
     }
 })
 
-// Map to track online users: { userId -> socketId }
-const onlineUsers = {}
-
 io.on("connection", async (socket) => {
   const userId = socket.handshake.query.userId
 
   if (userId) {
-    onlineUsers[userId] = socket.id
-    io.emit("onlineUsers", Object.keys(onlineUsers))  // broadcast to all
+    // Each user joins a dedicated room (`user:<userId>`) so messages, receipts, and typing
+    // events route across horizontally scaled instances via @socket.io/redis-adapter.
+    await socket.join(getUserRoom(userId))
+
+    try {
+      await markSocketOnline(userId, socket.id)
+      const onlineUsers = await getOnlineUserIds()
+      io.emit("onlineUsers", onlineUsers)
+    } catch (error) {
+      console.error("Error registering Redis presence:", error)
+    }
 
     // Flush any messages that arrived while this user was offline
     try {
-      await flushOfflineMessages({ userId, socket, io, onlineUsers })
+      await flushOfflineMessages({ userId, socket, io })
     } catch (error) {
       console.error("Error flushing offline messages:", error)
     }
   }
 
+  // Client heartbeat keeps this socket's Redis presence TTL fresh
+  socket.on("presence:heartbeat", async () => {
+    if (!userId) return
+    try {
+      await markSocketOnline(userId, socket.id)
+    } catch (error) {
+      console.error("Error refreshing presence heartbeat:", error)
+    }
+  })
+
   // Client confirms it received live or queued messages
   socket.on("message:delivered", async ({ messageIds } = {}) => {
     if (!userId) return
     try {
-      await markMessagesDelivered({ receiverId: userId, messageIds, io, onlineUsers })
+      await markMessagesDelivered({ receiverId: userId, messageIds, io })
     } catch (error) {
       console.error("Error in message:delivered handler:", error)
     }
@@ -54,38 +78,39 @@ io.on("connection", async (socket) => {
   socket.on("messages:read", async ({ senderId, messageIds } = {}) => {
     if (!userId || !senderId) return
     try {
-      await markMessagesRead({ readerId: userId, senderId, messageIds, io, onlineUsers })
+      await markMessagesRead({ readerId: userId, senderId, messageIds, io })
     } catch (error) {
       console.error("Error in messages:read handler:", error)
     }
   })
 
-  // Typing indicator
+  // Typing indicator routed through user rooms (works across multiple server instances)
   socket.on("typing", ({ to }) => {
-    const receiverSocketId = onlineUsers[to]
-    if (receiverSocketId) {
-      io.to(receiverSocketId).emit("typing", { from: userId })
+    if (to) {
+      io.to(getUserRoom(to)).emit("typing", { from: userId })
     }
   })
 
   socket.on("stopTyping", ({ to }) => {
-    const receiverSocketId = onlineUsers[to]
-    if (receiverSocketId) {
-      io.to(receiverSocketId).emit("stopTyping", { from: userId })
+    if (to) {
+      io.to(getUserRoom(to)).emit("stopTyping", { from: userId })
     }
   })
 
-  socket.on("disconnect", () => {
-    // Guard against reconnect race: only remove if this exact socket is still the active one
-    if (userId && onlineUsers[userId] === socket.id) {
-      delete onlineUsers[userId]
-      io.emit("onlineUsers", Object.keys(onlineUsers))  // broadcast updated list
+  socket.on("disconnect", async () => {
+    if (!userId) return
+    try {
+      await markSocketOffline(userId, socket.id)
+      const onlineUsers = await getOnlineUserIds()
+      io.emit("onlineUsers", onlineUsers)
+    } catch (error) {
+      console.error("Error clearing Redis presence on disconnect:", error)
     }
   })
 })
 
 // Export io so controllers can use it
-export { io, onlineUsers }
+export { io }
 
 // Middlewares
 app.use(express.json({ limit: "10mb" }));
@@ -105,9 +130,33 @@ app.use(cors({
 app.use("/api/auth",authRoutes)
 app.use("/api/message",messageRoutes)
 
+let presenceSweepTimer = null;
+
 const startServer = async() => {
     try {
         await connectDB();
+
+        const { pubClient, subClient } = await connectRedis();
+        if (pubClient && subClient) {
+            io.adapter(createAdapter(pubClient, subClient));
+            console.log("[Socket.IO] Redis adapter attached");
+        }
+
+        // Sweep expired heartbeat entries every 15s so crashed clients/instances
+        // are evicted from presence even if no disconnect event fired.
+        presenceSweepTimer = setInterval(async () => {
+            try {
+                const removed = await pruneExpiredPresence();
+                // Only broadcast if THIS instance actually removed expired sockets
+                if (removed > 0) {
+                    const onlineUsers = await getOnlineUserIds();
+                    io.emit("onlineUsers", onlineUsers);
+                }
+            } catch (error) {
+                console.error("Presence sweep error:", error);
+            }
+        }, 15_000);
+
         server.listen(PORT,()=>{
             console.log(`App is Running on http://localhost:${PORT}`)
         })
@@ -116,5 +165,14 @@ const startServer = async() => {
         process.exit(1)
     }
 }
+
+const shutdown = async () => {
+    if (presenceSweepTimer) clearInterval(presenceSweepTimer);
+    await disconnectRedis();
+    server.close(() => process.exit(0));
+};
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 startServer();

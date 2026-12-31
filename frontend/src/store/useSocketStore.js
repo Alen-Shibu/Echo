@@ -3,6 +3,16 @@ import { create } from 'zustand'
 import { io } from 'socket.io-client'
 
 const SOCKET_URL = import.meta.env.VITE_API_URL?.replace('/api', '') || 'http://localhost:5000'
+const HEARTBEAT_INTERVAL_MS = 20_000
+
+let heartbeatTimer = null
+
+function clearHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+}
 
 export const useSocketStore = create((set, get) => ({
   socket: null,
@@ -14,6 +24,20 @@ export const useSocketStore = create((set, get) => ({
     const socket = io(SOCKET_URL, {
       query: { userId },
       withCredentials: true
+    })
+
+    // Refresh server-side Redis presence TTL every 20s (TTL is 45s)
+    socket.on("connect", () => {
+      clearHeartbeat()
+      heartbeatTimer = setInterval(() => {
+        if (socket.connected) {
+          socket.emit("presence:heartbeat")
+        }
+      }, HEARTBEAT_INTERVAL_MS)
+    })
+
+    socket.on("disconnect", () => {
+      clearHeartbeat()
     })
 
     socket.on("onlineUsers", (users) => {
@@ -51,6 +75,7 @@ export const useSocketStore = create((set, get) => ({
   },
 
   disconnectSocket: () => {
+    clearHeartbeat()
     get().socket?.disconnect()
     set({ socket: null, onlineUsers: [] })
   },
