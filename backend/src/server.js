@@ -6,6 +6,7 @@ import http from "http"
 import {Server} from "socket.io"
 
 import {connectDB} from './lib/db.js'
+import { flushOfflineMessages, markMessagesDelivered, markMessagesRead } from './lib/messageDelivery.js'
 import authRoutes from './routes/auth.routes.js'
 import messageRoutes from './routes/message.routes.js'
 
@@ -24,13 +25,40 @@ const io = new Server(server,{
 // Map to track online users: { userId -> socketId }
 const onlineUsers = {}
 
-io.on("connection", (socket) => {
+io.on("connection", async (socket) => {
   const userId = socket.handshake.query.userId
 
   if (userId) {
     onlineUsers[userId] = socket.id
     io.emit("onlineUsers", Object.keys(onlineUsers))  // broadcast to all
+
+    // Flush any messages that arrived while this user was offline
+    try {
+      await flushOfflineMessages({ userId, socket, io, onlineUsers })
+    } catch (error) {
+      console.error("Error flushing offline messages:", error)
+    }
   }
+
+  // Client confirms it received live or queued messages
+  socket.on("message:delivered", async ({ messageIds } = {}) => {
+    if (!userId) return
+    try {
+      await markMessagesDelivered({ receiverId: userId, messageIds, io, onlineUsers })
+    } catch (error) {
+      console.error("Error in message:delivered handler:", error)
+    }
+  })
+
+  // Client confirms it opened/viewed messages from `senderId`
+  socket.on("messages:read", async ({ senderId, messageIds } = {}) => {
+    if (!userId || !senderId) return
+    try {
+      await markMessagesRead({ readerId: userId, senderId, messageIds, io, onlineUsers })
+    } catch (error) {
+      console.error("Error in messages:read handler:", error)
+    }
+  })
 
   // Typing indicator
   socket.on("typing", ({ to }) => {
@@ -48,8 +76,11 @@ io.on("connection", (socket) => {
   })
 
   socket.on("disconnect", () => {
-    delete onlineUsers[userId]
-    io.emit("onlineUsers", Object.keys(onlineUsers))  // broadcast updated list
+    // Guard against reconnect race: only remove if this exact socket is still the active one
+    if (userId && onlineUsers[userId] === socket.id) {
+      delete onlineUsers[userId]
+      io.emit("onlineUsers", Object.keys(onlineUsers))  // broadcast updated list
+    }
   })
 })
 

@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../store/useAuthStore";
 import { useChatStore } from "../store/useChatStore";
 import { useSocketStore } from "../store/useSocketStore";
-import {Send, LogOut, Users, MessageSquare, Menu, X, Volume2, VolumeX, Smile, Paperclip, CheckCheck} from "lucide-react";
+import {Send, LogOut, Users, MessageSquare, Menu, X, Volume2, VolumeX, Smile, Paperclip, Check, CheckCheck} from "lucide-react";
 import EmojiPicker from 'emoji-picker-react';
 import "./chatPage.css";
 
@@ -38,6 +38,29 @@ const ChatListItem = ({ user, active, onSelect, isOnline }) => (
   </button>
 );
 
+const DeliveryTicks = ({ status }) => {
+  const normalized = status || "sent";
+  if (normalized === "read") {
+    return (
+      <span title="Read" className="read-receipt status-read">
+        <CheckCheck size={14} />
+      </span>
+    );
+  }
+  if (normalized === "delivered") {
+    return (
+      <span title="Delivered" className="read-receipt status-delivered">
+        <CheckCheck size={14} />
+      </span>
+    );
+  }
+  return (
+    <span title="Sent" className="read-receipt status-sent">
+      <Check size={14} />
+    </span>
+  );
+};
+
 const MessageBubble = ({ message, isMe }) => (
   <div className={`message-wrapper ${isMe ? "me" : "them"}`}>
     <div className={`message-bubble ${isMe ? "me" : "them"}`}>
@@ -45,7 +68,7 @@ const MessageBubble = ({ message, isMe }) => (
       {message.text && <p>{message.text}</p>}
       <div className="message-meta">
         <span>{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-        {isMe && <CheckCheck size={14} className="read-receipt" />}
+        {isMe && <DeliveryTicks status={message.status} />}
       </div>
     </div>
   </div>
@@ -98,26 +121,52 @@ const ChatPage = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // ✅ Listen for incoming messages in real-time
+  // ✅ Play notification sound on incoming live or flushed messages
+  // (Message state & delivery/read acks are handled globally in useSocketStore -> useChatStore)
   useEffect(() => {
-    if (!socket || !selectedUser) return;
+    if (!socket) return;
 
-    const handleNewMessage = (message) => {
-      if (message.senderId === (selectedUser._id || selectedUser.id)) {
-        useChatStore.setState((state) => ({
-          messages: [...state.messages, message]
-        }));
+    const playSoundIfEnabled = (senderId) => {
+      if (isSoundEnabled && senderId !== authUser?._id) {
+        audioRef.current?.play().catch(e => console.log('Audio play failed:', e));
       }
-    // Play sound if enabled and message is NOT from current user
-    if (isSoundEnabled && message.senderId !== authUser?._id) {
-      audioRef.current?.play().catch(e => console.log('Audio play failed:', e));
-    }
     };
 
+    const handleNewMessageSound = (message) => playSoundIfEnabled(message?.senderId);
+    const handleQueuedSound = (queuedMessages) => {
+      if (Array.isArray(queuedMessages) && queuedMessages.some((m) => m.senderId !== authUser?._id)) {
+        playSoundIfEnabled(queuedMessages[0].senderId);
+      }
+    };
 
-    socket.on("newMessage", handleNewMessage);
-    return () => socket.off("newMessage", handleNewMessage);
-  }, [socket, selectedUser, isSoundEnabled, authUser?._id]);
+    socket.on("newMessage", handleNewMessageSound);
+    socket.on("queuedMessages", handleQueuedSound);
+    return () => {
+      socket.off("newMessage", handleNewMessageSound);
+      socket.off("queuedMessages", handleQueuedSound);
+    };
+  }, [socket, isSoundEnabled, authUser?._id]);
+
+  // ✅ When tab regains focus while a chat is open, mark any unread incoming messages as read
+  useEffect(() => {
+    if (!socket || !selectedUser) return;
+    const selectedId = selectedUser._id || selectedUser.id;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const unreadIds = useChatStore
+        .getState()
+        .messages.filter((m) => m.senderId === selectedId && m.status !== "read")
+        .map((m) => m._id);
+
+      if (unreadIds.length > 0) {
+        socket.emit("messages:read", { senderId: selectedId, messageIds: unreadIds });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [socket, selectedUser]);
 
   // ✅ Listen for typing events from the other person
   useEffect(() => {
