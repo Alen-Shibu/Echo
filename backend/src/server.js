@@ -15,6 +15,7 @@ import {
   pruneExpiredPresence,
 } from './lib/presence.js'
 import { flushOfflineMessages, getUserRoom, markMessagesDelivered, markMessagesRead } from './lib/messageDelivery.js'
+import { checkRateLimit } from './lib/rateLimit.js'
 import authRoutes from './routes/auth.routes.js'
 import messageRoutes from './routes/message.routes.js'
 
@@ -85,8 +86,18 @@ io.on("connection", async (socket) => {
   })
 
   // Typing indicator routed through user rooms (works across multiple server instances)
-  socket.on("typing", ({ to }) => {
-    if (to) {
+  // Per-socket rate limit prevents typing-event floods from spamming Redis pub/sub
+  socket.on("typing", async ({ to } = {}) => {
+    if (!to) return
+    try {
+      const { allowed } = await checkRateLimit({
+        key: `ratelimit:typing:socket:${socket.id}`,
+        max: 15,
+        windowSec: 5,
+      })
+      if (!allowed) return
+      io.to(getUserRoom(to)).emit("typing", { from: userId })
+    } catch {
       io.to(getUserRoom(to)).emit("typing", { from: userId })
     }
   })

@@ -100,11 +100,21 @@ initializeChat: async () => {
         if (!userId) throw new Error("No user selected")
         try {
             const res = await api.post(`/message/send/${userId}`, payload)
-            set((state) => ({ messages: [...state.messages, res.data] }))
+            set((state) => {
+                if (state.messages.some((m) => m._id === res.data._id)) return state;
+                return { messages: [...state.messages, res.data] };
+            })
             get().getAllChats()
             return res.data
         } catch (error) {
-            toast.error(error.response?.data?.message || "Failed to send message")
+            const status = error.response?.status;
+            const message = error.response?.data?.message || "Failed to send message";
+            if (status === 429) {
+                // Reuse a fixed toast ID so rapid retries update one toast instead of stacking
+                toast.error(message, { id: "rate-limit-toast", duration: 3500 });
+            } else {
+                toast.error(message);
+            }
             throw error
         }
     },
